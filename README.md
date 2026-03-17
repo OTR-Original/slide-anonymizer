@@ -1,5 +1,7 @@
 # Slide Anonymizer
 
+USE AT YOUR OWN RISK! I DO NOT GUARANTEE ANYTHING.
+
 Remove identifying information from whole-slide images used in digital pathology.
 
 - Whites out label and macro images (replaced with solid white — not blacked out)
