@@ -5,7 +5,7 @@
 #  Whites out label & macro images, and optionally strips identifying metadata
 #  (scan timestamps, filenames, scanner IDs) from SVS and NDPI files.
 #
-#  Supports: Aperio SVS, Hamamatsu NDPI, 3DHISTECH MRXS
+#  Supports: Aperio SVS, Hamamatsu NDPI
 #  Requires: Python 3.8+ (no external dependencies)
 #
 #  Copyright (c) 2007-2013 Carnegie Mellon University
@@ -30,9 +30,7 @@
 #  Boston, MA 02110-1301 USA.
 #
 
-from configparser import RawConfigParser
 from glob import glob
-from io import BytesIO, StringIO
 from optparse import OptionParser
 import os
 import re
@@ -85,12 +83,6 @@ COMPRESSION_JPEG = 7
 
 # Format headers
 LZW_CLEARCODE = b'\x80'
-JPEG_SOI = b'\xff\xd8'
-UTF8_BOM = b'\xef\xbb\xbf'
-
-# MRXS
-MRXS_HIERARCHICAL = 'HIERARCHICAL'
-MRXS_NONHIER_ROOT_OFFSET = 41
 
 # SVS metadata fields to strip (contain identifying / PHI-adjacent info).
 # ScannerType is intentionally preserved — useful for research studies.
@@ -796,117 +788,6 @@ class TiffEntry(object):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  MRXS support
-# ═══════════════════════════════════════════════════════════════════════════════
-
-class MrxsFile(object):
-    def __init__(self, filename):
-        dirname, ext = os.path.splitext(filename)
-        if ext != '.mrxs':
-            raise UnrecognizedFile
-
-        self._slidedatfile = os.path.join(dirname, 'Slidedat.ini')
-        self._dat = RawConfigParser()
-        self._dat.optionxform = str
-        try:
-            with open(self._slidedatfile, 'rb') as fh:
-                self._have_bom = (fh.read(len(UTF8_BOM)) == UTF8_BOM)
-                if not self._have_bom:
-                    fh.seek(0)
-                self._dat.read_file(fh)
-        except IOError:
-            raise UnrecognizedFile
-
-        self._indexfile = os.path.join(dirname,
-                self._dat.get(MRXS_HIERARCHICAL, 'INDEXFILE'))
-        self._datafiles = [os.path.join(dirname,
-                self._dat.get('DATAFILE', 'FILE_%d' % i))
-                for i in range(self._dat.getint('DATAFILE', 'FILE_COUNT'))]
-        self._make_levels()
-
-    def _make_levels(self):
-        self._levels = {}
-        self._level_list = []
-        layer_count = self._dat.getint(MRXS_HIERARCHICAL, 'NONHIER_COUNT')
-        for layer_id in range(layer_count):
-            level_count = self._dat.getint(MRXS_HIERARCHICAL,
-                                           f'NONHIER_{layer_id}_COUNT')
-            for level_id in range(level_count):
-                level = MrxsNonHierLevel(self._dat, layer_id, level_id,
-                                         len(self._level_list))
-                self._levels[(level.layer_name, level.name)] = level
-                self._level_list.append(level)
-
-    @classmethod
-    def _read_int32(cls, f):
-        buf = f.read(4)
-        if len(buf) != 4:
-            raise IOError('Short read')
-        return struct.unpack('<i', buf)[0]
-
-    @classmethod
-    def _assert_int32(cls, f, value):
-        v = cls._read_int32(f)
-        if v != value:
-            raise ValueError('%d != %d' % (v, value))
-
-    def _get_data_location(self, record):
-        with open(self._indexfile, 'rb') as fh:
-            fh.seek(MRXS_NONHIER_ROOT_OFFSET)
-            table_base = self._read_int32(fh)
-            fh.seek(table_base + record * 4)
-            list_head = self._read_int32(fh)
-            fh.seek(list_head)
-            self._assert_int32(fh, 0)
-            page = self._read_int32(fh)
-            fh.seek(page)
-            self._assert_int32(fh, 1)
-            self._read_int32(fh)
-            self._assert_int32(fh, 0)
-            self._assert_int32(fh, 0)
-            position = self._read_int32(fh)
-            size = self._read_int32(fh)
-            fileno = self._read_int32(fh)
-            return (self._datafiles[fileno], position, size)
-
-    def _zero_record(self, record):
-        path, offset, length = self._get_data_location(record)
-        with open(path, 'r+b') as fh:
-            fh.seek(offset)
-            buf = fh.read(len(JPEG_SOI))
-            if buf != JPEG_SOI:
-                raise IOError('Unexpected data in nonhier image (not JPEG?).')
-            fh.seek(offset)
-            fh.write(b'\0' * length)
-
-    def blackout_level(self, layer_name, level_name):
-        level = self._levels[(layer_name, level_name)]
-        record = level.record
-        self._zero_record(record)
-        self._write()
-
-    def _write(self):
-        buf = StringIO()
-        self._dat.write(buf)
-        with open(self._slidedatfile, 'wb') as fh:
-            if self._have_bom:
-                fh.write(UTF8_BOM)
-            fh.write(buf.getvalue().replace('\n', '\r\n'))
-
-
-class MrxsNonHierLevel(object):
-    def __init__(self, dat, layer_id, level_id, record):
-        self.layer_id = layer_id
-        self.id = level_id
-        self.record = record
-        self.layer_name = dat.get(MRXS_HIERARCHICAL, f'NONHIER_{layer_id}_NAME')
-        self.key_prefix = f'NONHIER_{layer_id}_VAL_{level_id}'
-        self.name = dat.get(MRXS_HIERARCHICAL, self.key_prefix)
-        self.section_key = self.key_prefix + '_SECTION'
-        self.section = dat.get(MRXS_HIERARCHICAL, self.section_key)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
 #  Format handlers
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1028,21 +909,9 @@ def do_hamamatsu_ndpi(filename, strip_metadata=False):
             raise IOError("No label in NDPI file (or none recognized).")
 
 
-def do_3dhistech_mrxs(filename):
-    """Anonymize a 3DHISTECH MRXS file."""
-    mrxs = MrxsFile(filename)
-    accept(filename, 'MRXS')
-
-    try:
-        mrxs.blackout_level('Scan data layer', 'ScanDataLayer_SlideBarcode')
-    except KeyError:
-        raise IOError('No label in MRXS file')
-
-
 format_handlers = [
     do_aperio_svs,
     do_hamamatsu_ndpi,
-    do_3dhistech_mrxs,
 ]
 
 
@@ -1051,7 +920,7 @@ def anonymize_file(filename, strip_metadata=True):
     Anonymize a single whole-slide image file.
 
     Args:
-        filename: Path to the slide file (.svs, .ndpi, or .mrxs)
+        filename: Path to the slide file (.svs or .ndpi)
         strip_metadata: If True, strip identifying metadata from SVS/NDPI files.
 
     Returns:
